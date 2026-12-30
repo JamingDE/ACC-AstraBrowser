@@ -125,7 +125,7 @@ async function clear(){
  if(old)await old.close().catch(()=>{})
 }
 async function open(storageState){
- context=await browser.newContext({storageState,viewport:{width:360,height:204},acceptDownloads:false,serviceWorkers:'block'})
+ context=await browser.newContext({storageState,deviceScaleFactor:hd?2:1,viewport:{width:360,height:204},acceptDownloads:false,serviceWorkers:'block'})
  context.setDefaultTimeout(5000)
  await context.route('**/*',route=>{
   const u=new URL(route.request().url())
@@ -227,6 +227,7 @@ function decrypt(value){
  return JSON.parse(Buffer.concat([c.update(b.subarray(12,-16)),c.final()]))
 }
 async function save(){
+ if(preview)return
  if(mode!=='v10'||!context||!page||page.isClosed())return
  const url=page.url()
  const data={kind,url:kind==='page'&&url.startsWith('https://')?url:'',state:await context.storageState()}
@@ -260,14 +261,14 @@ async function navigate(value){
  try{
   const result=await page.goto(u.href,{waitUntil:'commit',timeout:17000})
   if(result&&result.status()>=400)notice='HTTP '+result.status()+'  '+u.hostname
-  await sleep(500)
+  if(!hd)await sleep(500)
  }catch(e){notice=e.message.match(/ERR_[A-Z_]+/)?.[0]||'Navigation timed out'}
 }
 async function resume(key){
  if(page&&mode==='v10'&&!page.isClosed())return
  await close10()
  secret=crypto.createHash('sha256').update('Astra profile v10:'+key).digest()
- const packed=await store.get(slot)
+ const packed=preview?null:await store.get(slot)
  const saved=packed?decrypt(packed):{}
  await open(saved.state||{cookies:[],origins:[]})
  mode='v10'
@@ -279,8 +280,16 @@ const topButtons=[[0,27,'‹','back'],[27,54,'›','forward'],[54,92,'Home','hom
 const bottomButtons=[[0,34,'Up','up'],[34,76,'Down','down'],[76,116,'Enter','enter'],[116,145,'Del','erase'],[145,179,'Tab','tab'],[179,222,'Radio','radio'],[222,268,'Audio','audio'],[268,311,'Live','live'],[311,360,'More','more']]
 const moreButtons=[[0,40,'Aim','aim'],[40,74,'-Y','minus'],[74,108,'+Y','plus'],[108,148,'Click','click'],[148,196,'Frame','frame'],[196,244,'Reload','reload'],[244,310,'Clear data','forget'],[310,360,'Done','more']]
 let more=false
+async function timedCapture(){
+ let id
+ try{
+  const result=await Promise.race([cdp.send('Page.captureScreenshot',{format:'jpeg',quality:94,optimizeForSpeed:true}),
+    new Promise((_,reject)=>{id=setTimeout(()=>reject(Error('Capture timeout')),3500)})])
+  return Buffer.from(result.data,'base64')
+ }finally{clearTimeout(id)}
+}
 async function render10(){
- const label=notice|| (prompt?'Enter '+prompt:kind==='home'?'Search or enter URL':kind==='radio'?'Radio':' '+new URL(page.url()).hostname)
+ const label=(hd&&prompt&&draft?draft.slice(-24):notice)|| (prompt?'Enter '+prompt:kind==='home'?'Search or enter URL':kind==='radio'?'Radio':' '+new URL(page.url()).hostname)
  let svg='<svg width="360" height="264" xmlns="http://www.w3.org/2000/svg"><rect width="360" height="264" fill="#101c2a"/>'
  for(const [items,y,h] of [[topButtons,0,24],[more?moreButtons:bottomButtons,228,36]]){
   for(const [a,b,t,id] of items){
@@ -291,6 +300,22 @@ async function render10(){
   }
  }
  svg+='</svg>'
+ if(hd){
+  if(toolbarKey!==svg){
+   const scaled=svg.replace('width="360" height="264"','width="720" height="528" viewBox="0 0 360 264"')
+   toolbar=await sharp(Buffer.from(scaled)).removeAlpha().raw().toBuffer()
+   toolbarKey=svg
+  }
+  const shot=await timedCapture()
+  const layers=[{input:shot,left:0,top:48}]
+  if(aim)layers.push({input:Buffer.from('<svg width="720" height="528" xmlns="http://www.w3.org/2000/svg"><circle cx="'+2*point[0]+'" cy="'+(point[1]*2+48)+'" r="9" stroke="#fe4c3a" stroke-width="3" fill="none"/></svg>'),left:0,top:0})
+  const base=sharp(toolbar,{raw:{width:720,height:528,channels:3}}).composite(layers)
+  for(const quality of [86,68,46,26,12]){
+   const buf=await base.clone().jpeg({quality,optimiseCoding:false}).toBuffer()
+   if(buf.length<=46000)return buf.toString('base64')
+  }
+  throw Error('Image limit')
+ }
  let frame
  try{
   frame=await Promise.race([cdp.send('Page.captureScreenshot',{format:'png'}),sleep(9000).then(()=>{throw Error('Slow capture')})])
@@ -338,7 +363,7 @@ async function handle10(req,res,body){
   const dest=prompt;prompt=''
   if(dest==='forget'){
    if(input==='CLEAR'){
-    await store.del(slot);await close10();more=false
+    if(!preview)await store.del(slot);await close10();more=false
     await resume(req.headers['x-astra']);notice='Profile cleared'
     res.setHeader('X-Astra-Sound','off')
    }else notice='Clear canceled'
@@ -367,12 +392,134 @@ async function handle10(req,res,body){
   case 'more':more=!more;break
   case 'live':live=live?0:180;break
  }
+ if(hd)return
  if(!['tick','frame','pair'].includes(action))await sleep(220)
  if(page.url().startsWith('https://'))kind='page'
  if(op!=='tick'||live%10===0)await save()
  if(prompt)res.setHeader('X-Astra-Input',prompt)
  if(live)res.setHeader('X-Astra-Live','yes')
  return render10()
+}
+
+const {WebSocketServer}=require('ws')
+const sockets=new WebSocketServer({noServer:true,maxPayload:4096,perMessageDeflate:false})
+let hd=false,preview=false,draft='',toolbarKey='',toolbar=null
+function upgrade(req,socket,head){
+ socket.on('error',()=>{})
+ const reject=status=>socket.end('HTTP/1.1 '+status+'\r\nConnection: close\r\n\r\n')
+ if(req.url!=='/v11'||req.headers.origin||!process.env.V10_KEY_HASH||
+ digest(req.headers['x-astra']||'')!==process.env.V10_KEY_HASH)return reject('401 Unauthorized')
+ if(busy)return reject('409 Conflict')
+ sockets.handleUpgrade(req,socket,head,ws=>{
+  busy=true
+  ws.on('error',()=>ws.terminate())
+  run11(ws,req).catch(()=>{console.warn('Session interrupted');ws.terminate()})
+ })
+}
+async function run11(ws,req){
+ let closed=false,dirty=true,version=0,rendering=false,processing=false
+ let next=0,deadline=0,saveAt=0,lastInput=Date.now(),timer,previous='',sequence=0,missed=0
+ const queue=[]
+ const send=s=>{if(ws.readyState===1)ws.send(s)}
+ const meta={setHeader(k,v){
+  if(k==='X-Astra-Sound')send('audio '+v)
+  if(k==='X-Astra-State'){send('closed');ws.close()}
+ }}
+ ws.on('close',()=>{closed=true})
+ ws.on('message',(data,binary)=>{
+  if(binary||queue.length>=96)return ws.close(1008)
+  const message=data.toString()
+  if(!/^(tap|text|key|frame|pair)\n/.test(message))return
+  lastInput=Date.now()
+  queue.push(message)
+  if(timer)drain()
+ })
+ async function handle(message){
+  const [op,x,y,...rest]=message.split('\n'),value=rest.join('\n')
+  if(op==='key'){
+   const k=value
+   if(!/^(Enter|Backspace|Delete|[a-zA-Z0-9 äöüÄÖÜß])$/u.test(k))return
+   if(prompt&&prompt!=='type'){
+    if(k==='Enter'){
+     const v=draft;draft=''
+     await handle10(req,meta,'text\n0\n0\n'+v)
+    }else if(k==='Backspace'||k==='Delete')draft=draft.slice(0,-1)
+    else if(draft.length<512)draft+=k
+   }else{
+    prompt=''
+    if(k.length===1)await page.keyboard.insertText(k)
+    else await page.keyboard.press(k)
+   }
+  }else{
+   if(op==='text'||op==='tap')draft=''
+   await handle10(req,meta,message)
+  }
+  if(page?.url().startsWith('https://'))kind='page'
+ }
+ async function drain(){
+  if(processing||closed)return
+  processing=true
+  while(queue.length&&!closed){
+   const msg=queue.shift()
+   version++
+   try{await handle(msg)}catch{send('status Page busy - retry')}
+   if(!page)break
+   send('prompt '+prompt)
+   dirty=true
+   deadline=Date.now()+1500
+   next=Date.now()+35
+   if(!saveAt)saveAt=Date.now()+1600
+  }
+  processing=false
+ }
+ async function paint(){
+  const stamp=version
+  rendering=true
+  dirty=false
+  next=Date.now()+400
+  try{
+   const jpg=await render10()
+   if(version===stamp&&!closed&&ws.bufferedAmount<120000){
+    const hash=digest(jpg)
+    if(previous!==hash||preview){
+     send('image '+jpg)
+     previous=hash
+    }
+    missed=0
+   }
+  }catch{if(++missed<3)dirty=true;else send('status Frame delayed - tap More then Frame')}
+  finally{rendering=false}
+ }
+ try{
+  if(mode==='v10'){await save();await close10()}
+  preview=req.headers['x-astra-preview']==='1'
+  hd=true;more=false;draft='';last=Date.now()
+  await resume(req.headers['x-astra'])
+  live=180
+  deadline=Date.now()+1500
+  timer=setInterval(()=>{
+   if(closed)return
+   const now=Date.now()
+   if(now-lastInput>300000){ws.close();closed=true;return}
+   if(now-lastInput>90000&&live){live=0;dirty=true}
+   if(processing||!page)return
+   if(!rendering&&now>=next&&(dirty||live||now<deadline))paint()
+   if(saveAt&&now>=saveAt&&!rendering){
+    saveAt=0
+    processing=true
+    save().catch(()=>send('status Profile save failed')).finally(()=>{processing=false;drain()})
+   }
+  },20)
+  await drain()
+  while(!closed&&ws.readyState===1)await sleep(100)
+ }finally{
+  closed=true
+  clearInterval(timer)
+  while(processing||rendering)await sleep(25)
+  await save().catch(()=>{})
+  await close10().catch(()=>{})
+  hd=preview=busy=more=false
+ }
 }
 
 async function start(){
@@ -392,7 +539,7 @@ async function start(){
   res.setHeader('Cache-Control','no-store')
   const reply=(status,data)=>{res.statusCode=status;res.end(data)}
   if(stream&&req.url===stream&&req.method==='GET')return audio(res)
-  if(req.url==='/healthz')return reply(browser.isConnected()&&allowed&&process.env.V10_KEY_HASH&&store.status==='ready'?200:503,'astra-v10')
+  if(req.url==='/healthz')return reply(browser.isConnected()&&allowed&&process.env.V10_KEY_HASH&&store.status==='ready'?200:503,'astra-v11')
   if(req.url==='/')return reply(200,'Astra ACC v10 / private browser')
   const match=/^\/frame\.jpg\?x=(\d{1,3})&y=(\d{1,3})$/.exec(req.url)
   const modern=req.url==='/v10'
@@ -420,6 +567,6 @@ async function start(){
    if(modern)reply(200,await handle10(req,res,body))
    else reply(200,await act(body))
   }catch(e){console.warn('Action failed',e.name);reply(503)}finally{busy=false}
- }).listen(Number(env.PORT||10000),env.HOST||'0.0.0.0')
+ }).on('upgrade',upgrade).listen(Number(env.PORT||10000),env.HOST||'0.0.0.0')
 }
 start().catch(e=>{console.error(e.message);process.exit(1)})
