@@ -283,7 +283,8 @@ let more=false
 async function timedCapture(){
  let id
  try{
-  const result=await Promise.race([cdp.send('Page.captureScreenshot',{format:'jpeg',quality:95,optimizeForSpeed:true,clip:{x:0,y:0,width:360,height:204,scale:2}}),
+  const {cssVisualViewport:vs}=await cdp.send("Page.getLayoutMetrics")
+  const result=await Promise.race([cdp.send('Page.captureScreenshot',{format:'jpeg',quality:95,optimizeForSpeed:true,clip:{x:vs.pageX,y:vs.pageY,width:360,height:204,scale:2}}),
     new Promise((_,reject)=>{id=setTimeout(()=>reject(Error('Capture timeout')),3500)})])
   const buf=Buffer.from(result.data,'base64')
   const meta=await sharp(buf).metadata()
@@ -291,6 +292,7 @@ async function timedCapture(){
   return page.screenshot({type:'jpeg',quality:95,scale:'device',timeout:4500})
  }finally{clearTimeout(id)}
 }
+let lastCapture='',cachedFrame=''
 async function render10(){
  const label=(hd&&prompt&&draft?draft.slice(-24):notice)|| (prompt?'Enter '+prompt:kind==='home'?'Search or enter URL':kind==='radio'?'Radio':' '+new URL(page.url()).hostname)
  let svg='<svg width="360" height="264" xmlns="http://www.w3.org/2000/svg"><rect width="360" height="264" fill="#101c2a"/>'
@@ -310,12 +312,24 @@ async function render10(){
    toolbarKey=svg
   }
   const shot=await timedCapture()
-  const layers=[{input:shot,left:0,top:48}]
+  const signature=crypto.createHash('sha256').update(shot).update(svg+(aim?point.join(','):'')).digest('hex')
+  if(lastCapture===signature)return cachedFrame
+  const pixels=await sharp(shot).removeAlpha().raw().toBuffer()
+  if(pixels.length!==720*408*3)throw Error('Incorrect capture size')
+  const raster=Buffer.from(toolbar)
+  pixels.copy(raster,720*48*3)
+  const layers=[]
   if(aim)layers.push({input:Buffer.from('<svg width="720" height="528" xmlns="http://www.w3.org/2000/svg"><circle cx="'+2*point[0]+'" cy="'+(point[1]*2+48)+'" r="9" stroke="#fe4c3a" stroke-width="3" fill="none"/></svg>'),left:0,top:0})
-  const base=sharp(toolbar,{raw:{width:720,height:528,channels:3}}).composite(layers)
-  for(const quality of [86,68,46,26,12]){
+  const base=sharp(raster,{raw:{width:720,height:528,channels:3}})
+  if(aim)base.composite(layers)
+  const start=shot.length<40000?84:shot.length<82000?72:shot.length<140000?54:36
+  for(const quality of [start,Math.floor(start*0.68),24,10]){
    const buf=await base.clone().jpeg({quality,optimiseCoding:false}).toBuffer()
-   if(buf.length<=46000)return buf.toString('base64')
+   if(buf.length<=46000){
+    lastCapture=signature
+    cachedFrame=buf.toString('base64')
+    return cachedFrame
+   }
   }
   throw Error('Image limit')
  }
@@ -384,7 +398,11 @@ async function handle10(req,res,body){
    else if(action==='back')await localScreen('home')
    break
   case 'click':await click10();break
-  case 'up':case 'down':await page.mouse.move(...point);await page.mouse.wheel(0,action==='down'?155:-155);break
+  case 'up':case 'down':{
+   const deltaY=action==='down'?155:-155
+   await cdp.send('Input.dispatchMouseEvent',{type:'mouseWheel',x:point[0],y:point[1],deltaX:0,deltaY})
+   break
+  }
   case 'enter':case 'tab':case 'erase':await page.keyboard.press({enter:'Enter',tab:'Tab',erase:'Backspace'}[action]);break
   case 'audio':
    if(stream){silence();res.setHeader('X-Astra-Sound','off')}
@@ -506,7 +524,7 @@ async function run11(ws,req){
    if(now-lastInput>300000){ws.close();closed=true;return}
    if(now-lastInput>90000&&live){live=0;dirty=true}
    if(processing||!page)return
-   if(!rendering&&now>=next&&(dirty||live||now<deadline))paint()
+   if(!rendering&&now>=next&&(dirty||live||now<deadline)&&!(saveAt&&now>=saveAt))paint()
    if(saveAt&&now>=saveAt&&!rendering){
     saveAt=0
     processing=true
@@ -521,6 +539,7 @@ async function run11(ws,req){
   while(processing||rendering)await sleep(25)
   await save().catch(()=>{})
   await close10().catch(()=>{})
+  lastCapture=cachedFrame=toolbarKey='';toolbar=null
   hd=preview=busy=more=false
  }
 }
