@@ -243,7 +243,7 @@ async function close10(){
 async function localScreen(type){
  kind=type
  await page.goto('about:blank')
- await page.setContent(type==='radio'?radioPage:home)
+ await page.setContent(type==='radio'?radioPage:(hd?home.replace('/ &nbsp; 10','/ &nbsp; 11'):home))
 }
 async function navigate(value){
  let target=value.trim()
@@ -283,9 +283,12 @@ let more=false
 async function timedCapture(){
  let id
  try{
-  const result=await Promise.race([cdp.send('Page.captureScreenshot',{format:'jpeg',quality:94,optimizeForSpeed:true}),
+  const result=await Promise.race([cdp.send('Page.captureScreenshot',{format:'jpeg',quality:95,optimizeForSpeed:true,clip:{x:0,y:0,width:360,height:204,scale:2}}),
     new Promise((_,reject)=>{id=setTimeout(()=>reject(Error('Capture timeout')),3500)})])
-  return Buffer.from(result.data,'base64')
+  const buf=Buffer.from(result.data,'base64')
+  const meta=await sharp(buf).metadata()
+  if(meta.width===720&&meta.height===408)return buf
+  return page.screenshot({type:'jpeg',quality:95,scale:'device',timeout:4500})
  }finally{clearTimeout(id)}
 }
 async function render10(){
@@ -418,7 +421,7 @@ function upgrade(req,socket,head){
 }
 async function run11(ws,req){
  let closed=false,dirty=true,version=0,rendering=false,processing=false
- let next=0,deadline=0,saveAt=0,lastInput=Date.now(),timer,previous='',sequence=0,missed=0
+ let next=0,deadline=0,saveAt=0,lastInput=Date.now(),timer,previous='',missed=0
  const queue=[]
  const send=s=>{if(ws.readyState===1)ws.send(s)}
  const meta={setHeader(k,v){
