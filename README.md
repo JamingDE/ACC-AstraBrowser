@@ -14,7 +14,7 @@ A shared Chromium session for the Gadgets and Gizmos 2.2.4 Advanced Control Comp
 
 | Control | Action |
 | --- | --- |
-| Search | Enter a public HTTPS URL, a bare domain, DuckDuckGo keywords, or `wiki Minecraft`. For long URLs submit chunks prefixed with + and the final chunk prefixed with =. Each submission is limited to 64 characters including the prefix. |
+| Search | Enter a public HTTPS URL, a bare domain, DuckDuckGo keywords, `web Minecraft` for Wiby results, or `wiki Minecraft`. For long URLs submit chunks prefixed with + and the final chunk prefixed with =. Each submission is limited to 64 characters including the prefix. |
 | Page | Tap to click. The horizontal position comes from a slider. The vertical position snaps to a 12-pixel band. |
 | Tap / Aim | Toggle aiming. In Aim mode tap to position, adjust with -Y or +Y in 3-pixel steps, then press Click. |
 | Type | Click a field first. Type inserts text. Enter submits, Tab moves focus, Del acts as Backspace. |
@@ -24,7 +24,7 @@ A shared Chromium session for the Gadgets and Gizmos 2.2.4 Advanced Control Comp
 | Audio / Mute | Start or stop the ACC audio stream. Use Radio → Audio → Test tone to check the sound path. Station availability, codecs and regional restrictions vary. |
 | Stop | Request session closure, stop local sound and clear the graph's runtime key. Replace any sensitive text left in the text controls separately. |
 
-The free host can take time to wake up. Retry with **Frame** after a cold start. A session closes after five minutes without browser commands. Reopen the URL if the grid returns. Heavy sites may time out. Some sites reject cloud addresses or unsupported browsers. Search providers can block queries. If DuckDuckGo returns its home page, try Wikipedia directly. This is a low-frame-rate remote display with separate audio. Smooth video and synchronized livestreams are outside its practical limits.
+The free host can take time to wake up. Retry with **Frame** after a cold start. A session closes after five minutes without browser commands. Reopen the URL if the grid returns. Heavy sites may time out. Some sites reject cloud addresses or unsupported browsers. Search providers can block queries. If DuckDuckGo returns its home page, try the web or wiki prefix. This is a low-frame-rate remote display with separate audio. Smooth video and synchronized livestreams are outside its practical limits.
 
 ## Hosting
 
