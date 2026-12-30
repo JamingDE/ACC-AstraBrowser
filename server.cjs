@@ -101,7 +101,7 @@ proxy.on('connect',async(req,client,head)=>{
  }catch{client.destroy()}
 })
 const sleep=ms=>new Promise(r=>setTimeout(r,ms))
-let page,context,last=0,busy=false,browser,cal
+let page,cdp,context,last=0,busy=false,browser,cal
 const {spawn}=require('node:child_process')
 let stream='',encoder
 function silence(){
@@ -132,6 +132,8 @@ async function open(){
   return (u.protocol==='https:'&&!u.port&&!u.username&&!u.password?route.continue():route.abort()).catch(()=>{})
  })
  page=await context.newPage()
+ cdp=await context.newCDPSession(page)
+ page.on('crash',()=>page?.close().catch(()=>{}))
  context.on('page',p=>{
   if(p!==page)p.close().catch(()=>{})
  })
@@ -157,7 +159,7 @@ async function act(body){
 
  case 'go':{
   let target=value.trim()
-  if(/^wiki /i.test(target))target='https://en.wikipedia.org/wiki/Special:Search?search='+encodeURIComponent(target.slice(5))
+  if(/^wiki /i.test(target))target='https://en.wikipedia.org/w/index.php?search='+encodeURIComponent(target.slice(5))
   if(!/^https:\/\//i.test(target)){
    if(/^\w+:/.test(target))return 'HTTPS only\n'
    target=/^[\w.-]+\.[a-z]+([/?#]\S*)?$/i.test(target)?'https://'+target:'https://duckduckgo.com/?q='+encodeURIComponent(target)
@@ -166,7 +168,7 @@ async function act(body){
   try{url=new URL(target)}catch{return 'Invalid address\n'}
   if(url.protocol!=='https:'||url.port||url.username||url.password)return 'HTTPS only\n'
   try{
-   const r=await page.goto(url.href,{waitUntil:'commit',timeout:12000})
+   const r=await page.goto(url.href,{waitUntil:'commit',timeout:19000})
    if(r&&r.status()>=400)note='HTTP '+r.status()+' '
   }catch(e){return (e.message.match(/ERR_[A-Z_]+/)?.[0]||'Navigation timed out')+' / Back\n'}
   break
@@ -189,7 +191,11 @@ async function act(body){
  if(op!=='frame')await sleep(op==='go'?650:240)
  let jpg
  for(const quality of [72,45,24,10]){
-  jpg=await page.screenshot({type:'jpeg',quality,timeout:10000})
+  const frame=await Promise.race([
+   cdp.send('Page.captureScreenshot',{format:'jpeg',quality,optimizeForSpeed:true}),
+   sleep(10000).then(()=>{throw new Error('Screenshot timeout')})
+  ])
+  jpg=Buffer.from(frame.data,'base64')
   if(jpg.length<=22000)break
  }
  if(jpg.length>22000)return 'Frame too large\n'
