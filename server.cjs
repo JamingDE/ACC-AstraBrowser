@@ -124,8 +124,8 @@ async function clear(){
  context=page=null
  if(old)await old.close().catch(()=>{})
 }
-async function open(){
- context=await browser.newContext({viewport:{width:360,height:204},acceptDownloads:false,serviceWorkers:'block'})
+async function open(storageState){
+ context=await browser.newContext({storageState,viewport:{width:360,height:204},acceptDownloads:false,serviceWorkers:'block'})
  context.setDefaultTimeout(5000)
  await context.route('**/*',route=>{
   const u=new URL(route.request().url())
@@ -143,7 +143,7 @@ async function open(){
    if(a)a.target='_self'
   },true)
  })
- await page.setContent(grid.replace('72px','52px'))
+ if(!storageState)await page.setContent(grid.replace('72px','52px'))
 }
 async function act(body){
  const [op,x,y,...rest]=body.split('\n'),value=rest.join('\n')
@@ -202,6 +202,179 @@ async function act(body){
  const host=new URL(page.url()).hostname||'Astra'
  return note+host.slice(0,38)+'\n'+jpg.toString('base64')
 }
+const sharp=require('sharp')
+sharp.cache(false)
+sharp.concurrency(1)
+const Redis=require('ioredis')
+const store=new Redis(process.env.ASTRA_STORE,{maxRetriesPerRequest:1,commandTimeout:3500,connectTimeout:4000})
+store.on('error',()=>console.warn('Session store unavailable'))
+const slot='astra:profile:10'
+let secret,mode='',kind='home',lastSaved='',live=0,prompt='',notice='',aim=false,point=[180,102],chunks='',scroll=0
+const home=`<!doctype html><meta charset="utf-8"><style>
+*{box-sizing:border-box}body{margin:0;background:linear-gradient(130deg,#102440,#15192b);font:13px sans-serif;color:white;padding:22px}
+b{color:#74ead0;font-size:23px;letter-spacing:3px}small{float:right;color:#c1cedf;margin-top:8px}
+p{color:#b4cfe0;margin:7px 0 17px}main{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+button{color:white;border:1px solid #495e77;background:#243b58;border-radius:9px;height:40px;font:bold 13px sans-serif}
+</style><small>REMOTE &nbsp; / &nbsp; 10</small><b>ASTRA</b><p>Tap the address bar to search or open a site.</p>
+<main><button>DuckDuckGo</button><button>Radio Garden</button><button>Wikipedia</button><button>Web search</button></main>`
+function encrypt(value){
+ const iv=crypto.randomBytes(12),c=crypto.createCipheriv('aes-256-gcm',secret,iv)
+ return Buffer.concat([iv,c.update(value),c.final(),c.getAuthTag()]).toString('base64')
+}
+function decrypt(value){
+ const b=Buffer.from(value,'base64'),c=crypto.createDecipheriv('aes-256-gcm',secret,b.subarray(0,12))
+ c.setAuthTag(b.subarray(-16))
+ return JSON.parse(Buffer.concat([c.update(b.subarray(12,-16)),c.final()]))
+}
+async function save(){
+ if(mode!=='v10'||!context||!page||page.isClosed())return
+ const url=page.url()
+ const data={kind,url:kind==='page'&&url.startsWith('https://')?url:'',state:await context.storageState()}
+ const raw=JSON.stringify(data)
+ if(Buffer.byteLength(raw)>4000000)throw Error('Profile too large')
+ const id=digest(raw)
+ if(id!==lastSaved){await store.set(slot,encrypt(raw),'EX',2592000);lastSaved=id}
+}
+async function close10(){
+ await clear()
+ secret=null;mode='';notice=prompt=chunks=lastSaved='';live=0;aim=false;point=[180,102]
+}
+async function localScreen(type){
+ kind=type
+ await page.goto('about:blank')
+ await page.setContent(type==='radio'?radioPage:home)
+}
+async function navigate(value){
+ let target=value.trim()
+ if(!target)return
+ if(/^wiki /i.test(target))target='https://en.wikipedia.org/w/index.php?search='+encodeURIComponent(target.slice(5))
+ else if(/^web /i.test(target))target='https://wiby.me/?q='+encodeURIComponent(target.slice(4))
+ else if(!/^https:\/\//i.test(target)){
+  if(/^\w+:/.test(target)){notice='HTTPS addresses only';return}
+  target=/^[\w.-]+\.[a-z]+([/?#]\S*)?$/i.test(target)?'https://'+target:'https://duckduckgo.com/?q='+encodeURIComponent(target)
+ }
+ let u
+ try{u=new URL(target)}catch{notice='Invalid address';return}
+ if(u.protocol!=='https:'||u.port||u.username||u.password){notice='HTTPS addresses only';return}
+ kind='page'
+ try{
+  const result=await page.goto(u.href,{waitUntil:'commit',timeout:17000})
+  if(result&&result.status()>=400)notice='HTTP '+result.status()+'  '+u.hostname
+  await sleep(500)
+ }catch(e){notice=e.message.match(/ERR_[A-Z_]+/)?.[0]||'Navigation timed out'}
+}
+async function resume(key){
+ if(page&&mode==='v10'&&!page.isClosed())return
+ await close10()
+ secret=crypto.createHash('sha256').update('Astra profile v10:'+key).digest()
+ const packed=await store.get(slot)
+ const saved=packed?decrypt(packed):{}
+ await open(saved.state||{cookies:[],origins:[]})
+ mode='v10'
+ await localScreen(saved.kind==='radio'?'radio':'home')
+ if(saved.url)await navigate(saved.url)
+}
+function xml(t){return String(t).replace(/[^a-zA-Z0-9 ._:/?%+@=~#-]/g,' ')}
+const topButtons=[[0,27,'‹','back'],[27,54,'›','forward'],[54,92,'Home','home'],[92,277,'','address'],[277,318,'Type','type'],[318,360,'Stop','stop']]
+const bottomButtons=[[0,34,'Up','up'],[34,76,'Down','down'],[76,116,'Enter','enter'],[116,145,'Del','erase'],[145,179,'Tab','tab'],[179,222,'Radio','radio'],[222,268,'Audio','audio'],[268,311,'Live','live'],[311,360,'More','more']]
+const moreButtons=[[0,40,'Aim','aim'],[40,74,'-Y','minus'],[74,108,'+Y','plus'],[108,148,'Click','click'],[148,196,'Frame','frame'],[196,244,'Reload','reload'],[244,310,'Clear data','forget'],[310,360,'Done','more']]
+let more=false
+async function render10(){
+ const label=notice|| (prompt?'Enter '+prompt:kind==='home'?'Search or enter URL':kind==='radio'?'Radio':' '+new URL(page.url()).hostname)
+ let svg='<svg width="360" height="264" xmlns="http://www.w3.org/2000/svg"><rect width="360" height="264" fill="#101c2a"/>'
+ for(const [items,y,h] of [[topButtons,0,24],[more?moreButtons:bottomButtons,228,36]]){
+  for(const [a,b,t,id] of items){
+   const active=(id==='audio'&&stream)||(id==='live'&&live)||(id==='aim'&&aim)
+   const txt=id==='address'?xml(label.slice(0,26)):active?({audio:'Mute',live:'Pause',aim:'Aiming'})[id]:t
+   const color=id==='stop'||id==='forget'?'#783748':active?'#12786c':id==='address'?'#354e6a':'#20354b'
+   svg+='<rect x="'+(a+1)+'" y="'+(y+2)+'" width="'+(b-a-2)+'" height="'+(h-4)+'" rx="5" fill="'+color+'"/><text x="'+((a+b)/2)+'" y="'+(y+h/2+4)+'" font-family="DejaVu Sans" font-size="'+(id==='address'?10:id==='back'||id==='forward'?19:10)+'" text-anchor="middle" fill="#f3f8ff">'+txt+'</text>'
+  }
+ }
+ svg+='</svg>'
+ let frame
+ try{
+  frame=await Promise.race([cdp.send('Page.captureScreenshot',{format:'png'}),sleep(9000).then(()=>{throw Error('Slow capture')})])
+ }catch{
+  const buf=await page.screenshot({type:'png',timeout:7500})
+  frame={data:buf.toString('base64')}
+ }
+ const layers=[{input:Buffer.from(frame.data,'base64'),left:0,top:24}]
+ if(aim)layers.push({input:Buffer.from('<svg width="360" height="264" xmlns="http://www.w3.org/2000/svg"><circle cx="'+point[0]+'" cy="'+(point[1]+24)+'" r="5" stroke="#fe4c3a" stroke-width="2" fill="none"/></svg>'),left:0,top:0})
+ const base=sharp(Buffer.from(svg)).composite(layers)
+ for(const quality of [82,62,40,22,10]){
+  const buf=await base.clone().jpeg({quality,mozjpeg:false}).toBuffer()
+  if(buf.length<=22000)return buf.toString('base64')
+ }
+ throw Error('Image limit')
+}
+async function click10(){
+ const [x,y]=point
+ if(kind==='home'){
+  if(x<22||x>338||y<78||y>166)return
+  if(y<122){if(x<180)await navigate('https://duckduckgo.com/');else await localScreen('radio')}
+  else if(x<180)await navigate('https://www.wikipedia.org/')
+  else prompt='web'
+ }else await page.mouse.click(x,y)
+}
+async function handle10(req,res,body){
+ const [op,sx,sy,...parts]=body.split('\n'),x=Number(sx),y=Number(sy)
+ const input=parts.join('\n')
+ last=Date.now();notice=''
+ await resume(req.headers['x-astra'])
+ let action=op
+ if(op==='tap'){
+  if(!Number.isInteger(x)||!Number.isInteger(y)||x<0||x>=360||y<0||y>=264)throw Error('Coordinates')
+  prompt=''
+  if(y>=24&&y<228){point=[x,y-24];action=aim?'frame':'click'}
+  else action=(y<24?topButtons:more?moreButtons:bottomButtons).find(([a,b])=>x>=a&&x<b)[3]
+ }
+ if(op==='tick')live=Math.max(0,live-1)
+ if(action==='stop'){
+  await save();await close10();more=false
+  res.setHeader('X-Astra-State','closed')
+  return ''
+ }
+ if(action==='text'){
+  const dest=prompt;prompt=''
+  if(dest==='forget'){
+   if(input==='CLEAR'){
+    await store.del(slot);await close10();more=false
+    await resume(req.headers['x-astra']);notice='Profile cleared'
+    res.setHeader('X-Astra-Sound','off')
+   }else notice='Clear canceled'
+  }else if(dest==='type')await page.keyboard.insertText(input)
+  else if(dest==='address'||dest==='web'){
+   if(input.startsWith('+')){chunks=(chunks+input.slice(1)).slice(0,2000);prompt=dest;notice='Continue or finish with ='}
+   else{const v=input.startsWith('=')?chunks+input.slice(1):input;chunks='';await navigate(dest==='web'?'web '+v:v)}
+  }
+ }else switch(action){
+  case 'address':case 'type':case 'forget':prompt=action;break
+  case 'home':await localScreen('home');break
+  case 'radio':await localScreen('radio');break
+  case 'back':case 'forward':case 'reload':
+   if(kind==='page')await page[{back:'goBack',forward:'goForward',reload:'reload'}[action]]({waitUntil:'commit',timeout:12000})
+   else if(action==='back')await localScreen('home')
+   break
+  case 'click':await click10();break
+  case 'up':case 'down':await page.mouse.move(...point);await page.mouse.wheel(0,action==='down'?155:-155);break
+  case 'enter':case 'tab':case 'erase':await page.keyboard.press({enter:'Enter',tab:'Tab',erase:'Backspace'}[action]);break
+  case 'audio':
+   if(stream){silence();res.setHeader('X-Astra-Sound','off')}
+   else{stream='/audio/'+crypto.randomBytes(20).toString('hex')+'.mp3';res.setHeader('X-Astra-Sound',stream)}
+   break
+  case 'aim':aim=!aim;break
+  case 'minus':case 'plus':point[1]=Math.max(0,Math.min(203,point[1]+(action==='plus'?3:-3)));break
+  case 'more':more=!more;break
+  case 'live':live=live?0:180;break
+ }
+ if(!['tick','frame','pair'].includes(action))await sleep(220)
+ if(page.url().startsWith('https://'))kind='page'
+ if(op!=='tick'||live%10===0)await save()
+ if(prompt)res.setHeader('X-Astra-Input',prompt)
+ if(live)res.setHeader('X-Astra-Live','yes')
+ return render10()
+}
+
 async function start(){
  await new Promise(resolve=>proxy.listen(0,'127.0.0.1',resolve))
  const {ASTRA_KEY_HASH,...env}=process.env
@@ -210,17 +383,24 @@ async function start(){
   args:['--autoplay-policy=no-user-gesture-required','--disable-quic','--force-webrtc-ip-handling-policy=disable_non_proxied_udp','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']})
  browser.on('disconnected',()=>process.exit(1))
  
- setInterval(()=>{if(page&&!busy&&Date.now()-last>300000)clear()},15000)
+ setInterval(async()=>{
+  if(!page||busy||Date.now()-last<300000)return
+  busy=true
+  try{await save();await close10();more=false}catch{console.warn('Idle save failed')}finally{busy=false}
+ },15000)
  http.createServer(async(req,res)=>{
   res.setHeader('Cache-Control','no-store')
   const reply=(status,data)=>{res.statusCode=status;res.end(data)}
   if(stream&&req.url===stream&&req.method==='GET')return audio(res)
-  if(req.url==='/healthz')return reply(browser.isConnected()&&allowed?200:503,'astra-v9')
-  if(req.url==='/')return reply(200,'Astra ACC v9 / private browser')
+  if(req.url==='/healthz')return reply(browser.isConnected()&&allowed&&process.env.V10_KEY_HASH&&store.status==='ready'?200:503,'astra-v10')
+  if(req.url==='/')return reply(200,'Astra ACC v10 / private browser')
   const match=/^\/frame\.jpg\?x=(\d{1,3})&y=(\d{1,3})$/.exec(req.url)
-  if(!match&&(req.url!=='/v9'||req.method!=='POST'))return reply(404)
+  const modern=req.url==='/v10'
+  if(!match&&((!modern&&req.url!=='/v9')||req.method!=='POST'))return reply(404)
   if(match&&page)return reply(429)
-  if(!match&&(!allowed||digest(req.headers['x-astra']||'')!==allowed))return reply(401)
+  const hash=modern?process.env.V10_KEY_HASH:allowed
+  if(!match&&(!hash||digest(req.headers['x-astra']||'')!==hash))return reply(401)
+  if(!modern&&mode==='v10')return reply(409)
   if(busy)return reply(429)
   busy=true
   try{
@@ -237,7 +417,8 @@ async function start(){
    let body=''
    req.setEncoding('utf8')
    for await(const part of req){body+=part;if(body.length>3000)return reply(413)}
-   reply(200,await act(body))
+   if(modern)reply(200,await handle10(req,res,body))
+   else reply(200,await act(body))
   }catch(e){console.warn('Action failed',e.name);reply(503)}finally{busy=false}
  }).listen(Number(env.PORT||10000),env.HOST||'0.0.0.0')
 }
