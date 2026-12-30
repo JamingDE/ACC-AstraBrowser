@@ -20,6 +20,56 @@ document.querySelector('header').textContent='ASTRA   /   '+b.textContent+'   ('
 document.querySelector('main').append(b)
 }
 </script>`
+const radioPage=`<!doctype html><meta name="viewport" content="width=device-width">
+<style>body{background:#10232d;color:#eef;font:15px sans-serif;margin:12px}a{color:#7decc6}
+button{color:white;background:#23527b;border:0;border-radius:6px;padding:8px;margin:2px;min-height:32px}
+#list button{width:98%;text-align:left}input{width:170px;height:26px}</style>
+<a href="https://radio.garden/">Radio Garden globe</a> &nbsp; <button id="tone">Test tone</button>
+<p id="status">Turn Audio on, then select a station.</p>
+<form><input placeholder="Station name"><button>Find</button></form>
+<div id="list"></div><audio></audio>
+<script>
+const statusLine=document.querySelector('#status'),player=document.querySelector('audio'),list=document.querySelector('#list')
+function add(name,url){
+ const b=document.createElement('button')
+ b.textContent=name
+ b.onclick=async()=>{
+  player.src=url
+  statusLine.textContent='Tuning...'
+  try{await player.play();statusLine.textContent=name}
+  catch{statusLine.textContent='Station unavailable. Try another.'}
+ }
+ list.append(b)
+}
+function defaults(){
+ add('FIP / France','https://icecast.radiofrance.fr/fip-midfi.mp3')
+ add('BBC World Service','https://stream.live.vc.bbcmedia.co.uk/bbc_world_service')
+}
+defaults()
+document.querySelector('#tone').onclick=()=>{
+ const ctx=new AudioContext(),osc=ctx.createOscillator(),gain=ctx.createGain()
+ gain.gain.value=0.1;osc.connect(gain);gain.connect(ctx.destination)
+ osc.start();osc.stop(ctx.currentTime+3);osc.onended=()=>ctx.close()
+ statusLine.textContent='Playing a three-second test tone'
+}
+document.querySelector('form').onsubmit=async e=>{
+ e.preventDefault()
+ statusLine.textContent='Searching Radio Browser...'
+ const name=encodeURIComponent(document.querySelector('input').value)
+ for(const host of ['de1','fi1']){
+  try{
+   const r=await fetch('https://'+host+'.api.radio-browser.info/json/stations/search?hidebroken=true&limit=35&reverse=true&order=clickcount&name='+name,{signal:AbortSignal.timeout(6000)})
+   const stations=(await r.json()).filter(a=>!Number(a.hls)&&a.url_resolved.startsWith('https://'))
+   if(!stations.length)continue
+   list.replaceChildren()
+   for(const a of stations)add(a.name.slice(0,39),a.url_resolved)
+   statusLine.textContent='Radio Browser / choose a station'
+   return
+  }catch{}
+ }
+ statusLine.textContent='No results or directory unavailable'
+}
+</script>`
 const net=require('node:net')
 const dns=require('node:dns').promises
 const crypto=require('node:crypto')
@@ -97,7 +147,7 @@ async function act(body){
  const [op,x,y,...rest]=body.split('\n'),value=rest.join('\n')
  if(op==='stop'){await clear();return 'Stopped\n'}
  if(op==='mute'){silence();return 'Audio off\n'}
- if(!page||page.isClosed()){await clear();await open()}
+ if(op==='home'||!page||page.isClosed()){await clear();await open()}
  last=Date.now()
  const px=Number(x),py=Number(y)
  if(!Number.isInteger(px)||px<0||px>=360||!Number.isInteger(py)||py<0||py>=204)return 'Bad coordinates\n'
@@ -107,6 +157,7 @@ async function act(body){
 
  case 'go':{
   let target=value.trim()
+  if(/^wiki /i.test(target))target='https://en.wikipedia.org/wiki/Special:Search?search='+encodeURIComponent(target.slice(5))
   if(!/^https:\/\//i.test(target)){
    if(/^\w+:/.test(target))return 'HTTPS only\n'
    target=/^[\w.-]+\.[a-z]+([/?#]\S*)?$/i.test(target)?'https://'+target:'https://duckduckgo.com/?q='+encodeURIComponent(target)
@@ -117,10 +168,14 @@ async function act(body){
   try{
    const r=await page.goto(url.href,{waitUntil:'commit',timeout:12000})
    if(r&&r.status()>=400)note='HTTP '+r.status()+' '
-  }catch{return 'Load failed or blocked. Try Back\n'}
+  }catch(e){return (e.message.match(/ERR_[A-Z_]+/)?.[0]||'Navigation timed out')+' / Back\n'}
   break
  }
- case 'home':await clear();await open();break
+ case 'radio':
+  await page.goto('about:blank')
+  await page.setContent(radioPage)
+  break
+ case 'home':break
  case 'back':await page.goBack({waitUntil:'commit'});break
  case 'next':await page.goForward({waitUntil:'commit'});break
  case 'reload':await page.reload({waitUntil:'commit'});break
@@ -134,11 +189,11 @@ async function act(body){
  if(op!=='frame')await sleep(op==='go'?650:240)
  let jpg
  for(const quality of [72,45,24,10]){
-  jpg=await page.screenshot({type:'jpeg',quality,timeout:6000})
+  jpg=await page.screenshot({type:'jpeg',quality,timeout:10000})
   if(jpg.length<=22000)break
  }
  if(jpg.length>22000)return 'Frame too large\n'
- const host=new URL(page.url()).hostname||'Astra / Calibration'
+ const host=new URL(page.url()).hostname||'Astra'
  return note+host.slice(0,38)+'\n'+jpg.toString('base64')
 }
 async function start(){
@@ -148,8 +203,7 @@ async function start(){
   proxy:{server:'http://127.0.0.1:'+proxy.address().port,bypass:'<-loopback>'},
   args:['--autoplay-policy=no-user-gesture-required','--disable-quic','--force-webrtc-ip-handling-policy=disable_non_proxied_udp','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']})
  browser.on('disconnected',()=>process.exit(1))
- cal=await browser.newPage({viewport,offline:true})
- await cal.setContent(grid)
+ 
  setInterval(()=>{if(page&&!busy&&Date.now()-last>300000)clear()},15000)
  http.createServer(async(req,res)=>{
   res.setHeader('Cache-Control','no-store')
@@ -167,16 +221,18 @@ async function start(){
    if(match){
     const [,x,y]=match.map(Number)
     if(x>=360||y<48||y>=264)return reply(400)
+    if(!cal){cal=await browser.newPage({viewport,offline:true});await cal.setContent(grid)}
     await cal.mouse.click(x,y)
     res.setHeader('Content-Type','image/jpeg')
     return reply(200,await cal.screenshot({type:'jpeg',quality:75,timeout:5000}))
    }
+   if(cal){await cal.close();cal=null}
    req.setTimeout(10000,()=>req.destroy())
    let body=''
    req.setEncoding('utf8')
    for await(const part of req){body+=part;if(body.length>3000)return reply(413)}
    reply(200,await act(body))
-  }catch{reply(503)}finally{busy=false}
+  }catch(e){console.warn('Action failed',e.name);reply(503)}finally{busy=false}
  }).listen(Number(env.PORT||10000),env.HOST||'0.0.0.0')
 }
 start().catch(e=>{console.error(e.message);process.exit(1)})
